@@ -263,6 +263,20 @@ static struct retro_core_option_v2_definition option_defs_us[] = {
       },
       "enabled"
    },
+   {
+      "hatari_tos_pal",
+      "Run a US TOS at 50 Hz",
+      "Run a US TOS at 50 Hz",
+      "A US TOS 1.x starts the machine at 60 Hz, where many European games never start. Enabled starts it at 50 Hz, as a European ST does. Requires restarting content.",
+      NULL,
+      "rom",
+      {
+         { "enabled",  NULL },
+         { "disabled", NULL },
+         { NULL, NULL },
+      },
+      "enabled"
+   },
 
    /* ---------------- Memory ---------------- */
    {
@@ -780,6 +794,8 @@ void libretro_set_core_options(retro_environment_t environ_cb,
 /* ------------------------------------------------------------------- */
 /* Core options helpers                                                */
 /* ------------------------------------------------------------------- */
+bool Retro_TosPal = true;	/* read by tos.c */
+
 static bool Core_GetVariable(const char *key, struct retro_variable *var)
 {
 	var->key = key;
@@ -875,6 +891,7 @@ void Core_ApplyBootOptions(void)
  
 	/* --- ROM --- */
 	ConfigureParams.Rom.bPatchTos = Core_VarBool("hatari_patch_tos", true);
+	Retro_TosPal = Core_VarBool("hatari_tos_pal", true);
  
 	/* --- Memory --- */
 	ConfigureParams.Memory.STRamSize_KB = Core_VarInt("hatari_memory_size", 1024);

@@ -1228,6 +1228,16 @@ int TOS_InitImage(void)
 
 	/* whether to override EmuTOS country code */
 	osconf = STMemory_ReadWord(TosAddress+0x1C);
+#ifdef LIBRETRO
+	/* A US TOS starts the ST at 60 Hz, and many European games then never
+	 * start: their loaders wait for the 50 Hz bit of the sync register.
+	 * TOS 2 and later are left alone (they check their ROM's CRC). */
+	{
+		extern bool Retro_TosPal;
+		if (Retro_TosPal && bUseTos && !bIsEmuTOS && TosVersion < 0x0200 && !(osconf & 1))
+			STMemory_WriteWord(TosAddress+0x1C, osconf |= 1);
+	}
+#endif
 	countrycode = osconf >> 1;
 	if (bIsEmuTOS && countrycode == TOS_LANG_ALL && !NvRam_Present() &&
 	    ConfigureParams.Keyboard.nCountryCode != TOS_LANG_UNKNOWN)

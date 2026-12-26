@@ -7133,30 +7133,37 @@ static uint8_t	FDC_ReadSector_MFM ( uint8_t Drive , uint8_t Track , uint8_t Sect
 
 	s = &(MFM_STREAMS[ Drive ]);
 
-	FDC.AM_Detector_Mode = FDC_AM_DET_MODE_AUTO_OFF;
 	Time_ns = 0;
 
-	/* Search 3 A1 sync marks, return on index pulse */
-	StatusMask = FDC_AM_DET_STATUS_SYNC_A1_X3;
-	Res = FDC_MFM_Process_MultiBits_Index ( s , StatusMask , &Time_ns , &FdcCycles , false );
-	if ( Res != FDCEMU_RETURN_OK )
-		return FDC_STR_BIT_RNF;
-
-	/* DAM : Header, should be 0xFB or 0xF8, don't return on index pulse */
-	StatusMask = FDC_AM_DET_STATUS_DR_READY;
-	Res = FDC_MFM_Process_MultiBits_Index ( s , StatusMask , &Time_ns , &FdcCycles , false );
-	if ( Res != FDCEMU_RETURN_OK )
-		return FDC_STR_BIT_RNF;
-
-	if ( ( FDC.DR & 0xFE ) == 0xFA )				/* normal DAM 0xFB or 0xFA */
-		Deleted_DAM = false;
-	else if ( ( FDC.DR & 0xFE ) == 0xF8 )				/* deleted DAM 0xF8 or 0xF9 */
-		Deleted_DAM = true;
-	else
+	/* The WD1772 looks for a data mark for 43 bytes after the ID field. A mark of another kind */
+	/* in that time is passed over : X-Out has a second ID field between each ID field and its data, */
+	/* and its data mark starts 43 bytes after the first one */
+	for ( ; ; )
 	{
-		FdcCycles = FDC_NsToFdcCycles ( Time_ns );
-		return FDC_STR_BIT_RNF;
+		FDC.AM_Detector_Mode = FDC_AM_DET_MODE_AUTO_OFF;
+
+		/* Search 3 A1 sync marks, return on index pulse */
+		StatusMask = FDC_AM_DET_STATUS_SYNC_A1_X3;
+		Res = FDC_MFM_Process_MultiBits_Index ( s , StatusMask , &Time_ns , &FdcCycles , false );
+		if ( Res != FDCEMU_RETURN_OK )
+			return FDC_STR_BIT_RNF;
+
+		/* DAM : Header, should be 0xFB or 0xF8, don't return on index pulse */
+		StatusMask = FDC_AM_DET_STATUS_DR_READY;
+		Res = FDC_MFM_Process_MultiBits_Index ( s , StatusMask , &Time_ns , &FdcCycles , false );
+		if ( Res != FDCEMU_RETURN_OK )
+			return FDC_STR_BIT_RNF;
+
+		if ( ( FDC.DR & 0xFC ) == 0xF8 )			/* DAM 0xFB or 0xFA, deleted DAM 0xF8 or 0xF9 */
+			break;
+
+		if ( Time_ns > 44 * 16 * 2000 )				/* 43 bytes and the mark, 16 cells of 2 us each */
+		{
+			FdcCycles = FDC_NsToFdcCycles ( Time_ns );
+			return FDC_STR_BIT_RNF;
+		}
 	}
+	Deleted_DAM = ( FDC.DR & 0xFE ) == 0xF8;
 
 	*pSectorSize = 128 << ( FDC_NextSectorID_LEN_MFM() & FDC_SECTOR_SIZE_MASK );
 

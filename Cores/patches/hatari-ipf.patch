@@ -1,0 +1,477 @@
+diff --git a/src/fdc.c b/src/fdc.c
+index 9b3e27d..ac5a4af 100644
+--- a/src/fdc.c
++++ b/src/fdc.c
+@@ -7133,30 +7133,37 @@ static uint8_t	FDC_ReadSector_MFM ( uint8_t Drive , uint8_t Track , uint8_t Sect
+ 
+ 	s = &(MFM_STREAMS[ Drive ]);
+ 
+-	FDC.AM_Detector_Mode = FDC_AM_DET_MODE_AUTO_OFF;
+ 	Time_ns = 0;
+ 
+-	/* Search 3 A1 sync marks, return on index pulse */
+-	StatusMask = FDC_AM_DET_STATUS_SYNC_A1_X3;
+-	Res = FDC_MFM_Process_MultiBits_Index ( s , StatusMask , &Time_ns , &FdcCycles , false );
+-	if ( Res != FDCEMU_RETURN_OK )
+-		return FDC_STR_BIT_RNF;
++	/* The WD1772 looks for a data mark for 43 bytes after the ID field. A mark of another kind */
++	/* in that time is passed over : X-Out has a second ID field between each ID field and its data, */
++	/* and its data mark starts 43 bytes after the first one */
++	for ( ; ; )
++	{
++		FDC.AM_Detector_Mode = FDC_AM_DET_MODE_AUTO_OFF;
+ 
+-	/* DAM : Header, should be 0xFB or 0xF8, don't return on index pulse */
+-	StatusMask = FDC_AM_DET_STATUS_DR_READY;
+-	Res = FDC_MFM_Process_MultiBits_Index ( s , StatusMask , &Time_ns , &FdcCycles , false );
+-	if ( Res != FDCEMU_RETURN_OK )
+-		return FDC_STR_BIT_RNF;
++		/* Search 3 A1 sync marks, return on index pulse */
++		StatusMask = FDC_AM_DET_STATUS_SYNC_A1_X3;
++		Res = FDC_MFM_Process_MultiBits_Index ( s , StatusMask , &Time_ns , &FdcCycles , false );
++		if ( Res != FDCEMU_RETURN_OK )
++			return FDC_STR_BIT_RNF;
+ 
+-	if ( ( FDC.DR & 0xFE ) == 0xFA )				/* normal DAM 0xFB or 0xFA */
+-		Deleted_DAM = false;
+-	else if ( ( FDC.DR & 0xFE ) == 0xF8 )				/* deleted DAM 0xF8 or 0xF9 */
+-		Deleted_DAM = true;
+-	else
+-	{
+-		FdcCycles = FDC_NsToFdcCycles ( Time_ns );
+-		return FDC_STR_BIT_RNF;
++		/* DAM : Header, should be 0xFB or 0xF8, don't return on index pulse */
++		StatusMask = FDC_AM_DET_STATUS_DR_READY;
++		Res = FDC_MFM_Process_MultiBits_Index ( s , StatusMask , &Time_ns , &FdcCycles , false );
++		if ( Res != FDCEMU_RETURN_OK )
++			return FDC_STR_BIT_RNF;
++
++		if ( ( FDC.DR & 0xFC ) == 0xF8 )			/* DAM 0xFB or 0xFA, deleted DAM 0xF8 or 0xF9 */
++			break;
++
++		if ( Time_ns > 44 * 16 * 2000 )				/* 43 bytes and the mark, 16 cells of 2 us each */
++		{
++			FdcCycles = FDC_NsToFdcCycles ( Time_ns );
++			return FDC_STR_BIT_RNF;
++		}
+ 	}
++	Deleted_DAM = ( FDC.DR & 0xFE ) == 0xF8;
+ 
+ 	*pSectorSize = 128 << ( FDC_NextSectorID_LEN_MFM() & FDC_SECTOR_SIZE_MASK );
+ 
+diff --git a/src/floppies/ipf_dsk.c b/src/floppies/ipf_dsk.c
+index 59e4fe8..bd8ec5f 100644
+--- a/src/floppies/ipf_dsk.c
++++ b/src/floppies/ipf_dsk.c
+@@ -10,7 +10,6 @@
+  */
+ 
+ #include <string.h>
+-#include <errno.h>
+ 
+ #include "main.h"
+ #include "file.h"
+@@ -40,6 +39,9 @@ typedef struct {
+ 	uint32_t	flux_count;
+ 	uint32_t	track_len_ns;	/* Duration of one revolution (ns) */
+ 	bool		valid;
++	bool		weak;		/* Has weak bits: flux is made again for each revolution */
++	uint32_t	*cells;		/* Weak tracks only; NULL for an unformatted one */
++	uint32_t	cell_count;
+ } IPF_TRACK_FLUX;
+ 
+ typedef struct track_info {
+@@ -77,8 +79,8 @@ static bool ipf_generate_block(ipf_decode *dec, const track_info *t, uint32_t id
+ 		uint32_t ipos, uint32_t *track, uint32_t *pos, uint32_t *dpos,
+ 		uint32_t *gpos, uint32_t *spos, bool *context);
+ static uint32_t block_compute_real_size(const track_info *t);
+-static bool ipf_cells_to_flux(ipf_decode *dec, const uint32_t *cells,
+-				uint32_t cell_count, IPF_TRACK_FLUX *out);
++static void ipf_cells_to_flux(const uint32_t *cells, uint32_t cell_count,
++				uint32_t *seed, IPF_TRACK_FLUX *out);
+ 
+ 
+ static int ipf_identify(const uint8_t *h, size_t size)
+@@ -322,19 +324,6 @@ static void ipf_rotate(uint32_t *track, uint32_t offset, uint32_t size)
+ 	}
+ }
+ 
+-static void ipf_mark_track_splice(uint32_t *track, uint32_t offset, uint32_t size)
+-{
+-	for(int i=0; i<3; i++) {
+-		uint32_t pos = (offset + i) % size;
+-		uint32_t v = track[pos];
+-		if ((v & MG_MASK) == MG_0)
+-			v = (v & TIME_MASK) | MG_1;
+-		else if ((v & MG_MASK) == MG_1)
+-			v = (v & TIME_MASK) | MG_0;
+-		track[pos] = v;
+-	}
+-}
+-
+ static void timing_set(uint32_t *track, uint32_t start, uint32_t end,
+                        uint32_t time)
+ {
+@@ -488,7 +477,10 @@ static bool ipf_generate_track(ipf_decode *dec, track_info *t)
+ 
+ 	data_pos[t->block_count] = pos;
+ 
+-	ipf_mark_track_splice(track, splice_pos[t->block_count-1], t->size_cells);
++	/* MAME flips three cells at the write splice here. With the splice at
++	 * the end of the last gap those are the first cells of the first
++	 * block: its ID field lost one of its three sync marks, which this
++	 * WD1772 needs, so that sector was never found. The splice stays clean. */
+ 
+ 	if(!generate_timings(t, track, data_pos, gap_pos)) {
+ 		goto done;
+@@ -499,10 +491,27 @@ static bool ipf_generate_track(ipf_decode *dec, track_info *t)
+ 
+ cells_to_flux:
+ 	memset(&flux, 0, sizeof(flux));
+-	if (!ipf_cells_to_flux(dec, track, t->size_cells, &flux))
+-		goto done;
++	flux.cell_count = t->size_cells;
++	flux.valid = true;
++	flux.weak = t->type == 1;
++	for (uint32_t i = 0; i < t->size_cells && !flux.weak; i++)
++		flux.weak = (track[i] & MG_MASK) == MG_N;
++
++	if (!flux.weak) {
++		/* At most one flux per cell; give back what is not used */
++		flux.flux = malloc((t->size_cells + 1) * sizeof(uint32_t));
++		if (!flux.flux)
++			goto done;
++		ipf_cells_to_flux(track, t->size_cells, NULL, &flux);
++		flux.flux = realloc(flux.flux, flux.flux_count * sizeof(uint32_t));
++	} else if (t->type != 1) {
++		/* Kept for ipf_select_track / ipf_next_flux, which make the flux */
++		flux.cells = track;
++		track = NULL;
++	}
+ 
+ 	free(dec->tracks[t->cylinder][t->head].flux);
++	free(dec->tracks[t->cylinder][t->head].cells);
+ 	dec->tracks[t->cylinder][t->head] = flux;
+ 
+ 	ok = true;
+@@ -872,98 +881,62 @@ static uint32_t block_compute_real_size(const track_info *t)
+ /**
+  * Convert magnetic cell levels to a list of flux intervals (nanoseconds).
+  * MG_1 cells produce a flux at mid-cell (see generate_track_from_levels in
+- * MAME). MG_N (weak) cells randomly produce a flux.
++ * MAME). The list ends at the last flux: the time from there to the index
++ * is added to the first interval of the next revolution by ipf_next_flux,
++ * so no flux is made up at the index (one there broke sectors that span it).
++ *
++ * MG_N (weak) cells read as MFM-encoded random data, new on every call:
++ * a weak sector must differ from one read to the next, and random raw
++ * cells could form a sync mark. cells == NULL is an unformatted track.
++ * out->flux must have room for cell_count + 1 entries.
+  */
+-static bool ipf_cells_to_flux(ipf_decode *dec, const uint32_t *cells,
+-				uint32_t cell_count, IPF_TRACK_FLUX *out)
++static void ipf_cells_to_flux(const uint32_t *cells, uint32_t cell_count,
++				uint32_t *seed, IPF_TRACK_FLUX *out)
+ {
+-	uint32_t *flux;
+ 	uint32_t flux_count = 0;
+-	uint32_t flux_alloc;
+ 	uint32_t total_time = 0;
+ 	uint32_t last_flux = 0;
++	uint32_t run = 0;
++	bool prev = false, data = false;
+ 	uint32_t i;
+-	bool first = true;
+-
+-	flux_alloc = cell_count / 2 + 16;
+-	flux = malloc(flux_alloc * sizeof(uint32_t));
+-	if (!flux)
+-		return false;
+ 
+ 	for (i = 0; i < cell_count; i++)
+ 	{
+-		uint32_t bit = cells[i] & MG_MASK;
+-		uint32_t time = cells[i] & TIME_MASK;
+-		bool emit = false;
+-
+-		if (bit == MG_1)
+-			emit = true;
+-		else if (bit == MG_N)
+-			emit = (Hatari_rand() & 0x4000) != 0;
++		uint32_t bit = cells ? cells[i] & MG_MASK : MG_N;
++		uint32_t time = cells ? cells[i] & TIME_MASK : 2000;
++		bool emit;
+ 
+-		if (emit)
++		if (bit == MG_N)
+ 		{
+-			uint32_t flux_pos = total_time + (time >> 1);
+-			uint32_t interval;
+-
+-			if (first)
++			if (!(run++ & 1))
+ 			{
+-				/* First flux: interval from index (0) to this flux */
+-				interval = flux_pos;
+-				first = false;
++				data = mfm_stream_rnd16(seed) & 0x100;
++				emit = !(prev || data);
+ 			}
+ 			else
+-				interval = flux_pos - last_flux;
++				emit = prev = data;
++		}
++		else
++		{
++			emit = prev = bit == MG_1;
++			run = 0;
++		}
+ 
+-			if (interval == 0)
+-				interval = 1;
++		if (emit)
++		{
++			uint32_t flux_pos = total_time + (time >> 1);
+ 
+-			if (flux_count >= flux_alloc)
+-			{
+-				uint32_t *nf;
+-				flux_alloc *= 2;
+-				nf = realloc(flux, flux_alloc * sizeof(uint32_t));
+-				if (!nf)
+-				{
+-					free(flux);
+-					return false;
+-				}
+-				flux = nf;
+-			}
+-			flux[flux_count++] = interval;
++			out->flux[flux_count++] = flux_pos - last_flux;
+ 			last_flux = flux_pos;
+ 		}
+ 		total_time += time;
+ 	}
+ 
+ 	if (flux_count == 0)
+-	{
+-		/* Unformatted / empty: one long gap for a full revolution */
+-		flux[0] = total_time ? total_time : 200000000u;
+-		flux_count = 1;
+-		last_flux = total_time ? total_time : 200000000u;
+-	}
+-	else if (last_flux < total_time)
+-	{
+-		/* Trailing gap from last flux back to index so intervals sum to track length */
+-		if (flux_count >= flux_alloc)
+-		{
+-			uint32_t *nf = realloc(flux, (flux_count + 1) * sizeof(uint32_t));
+-			if (!nf)
+-			{
+-				free(flux);
+-				return false;
+-			}
+-			flux = nf;
+-		}
+-		flux[flux_count++] = total_time - last_flux;
+-	}
++		out->flux[flux_count++] = total_time;	/* No flux at all: one per revolution */
+ 
+-	out->flux = flux;
+ 	out->flux_count = flux_count;
+-	out->track_len_ns = total_time ? total_time : 200000000u;
+-	out->valid = true;
+-	return true;
++	out->track_len_ns = total_time;
+ }
+ 
+ struct ipf_stream {
+@@ -993,6 +966,7 @@ static int ipf_select_track (struct mfm_stream *s, unsigned int tracknr)
+ {
+ 	struct ipf_stream *ips = s->type.flux_struct_param;
+ 	ipf_decode *dec;
++	IPF_TRACK_FLUX *t;
+ 	unsigned int cyl = tracknr >> 1;
+ 	unsigned int head = tracknr & 1;
+ 
+@@ -1003,12 +977,27 @@ static int ipf_select_track (struct mfm_stream *s, unsigned int tracknr)
+ 	if (!dec || cyl >= IPF_MAX_CYLINDER || head >= IPF_MAX_HEAD)
+ 		return -1;
+ 
+-	if (!dec->tracks[cyl][head].valid || !dec->tracks[cyl][head].flux)
+-		return -1;
++	t = &dec->tracks[cyl][head];
++	if (!t->valid)
++	{
++		/* Not in the image (the back of a single-sided disk): unformatted.
++		 * Failing here left the stream on the previous track, whose
++		 * sectors were then read as this one's. */
++		t->weak = true;
++		t->cell_count = 100000;
++	}
++	if (t->weak)
++	{
++		if (!t->flux)
++			t->flux = malloc((t->cell_count + 1) * sizeof(uint32_t));
++		if (!t->flux)
++			return -1;
++		ipf_cells_to_flux(t->cells, t->cell_count, &s->prng_seed, t);
++	}
+ 
+-	ips->flux = dec->tracks[cyl][head].flux;
+-	ips->flux_count = dec->tracks[cyl][head].flux_count;
+-	ips->track_len_ns = dec->tracks[cyl][head].track_len_ns;
++	ips->flux = t->flux;
++	ips->flux_count = t->flux_count;
++	ips->track_len_ns = t->track_len_ns;
+ 	ips->track = tracknr;
+ 	ips->flux_idx = 0;
+ 	ips->acc_ns = 0;
+@@ -1033,7 +1022,7 @@ static void ipf_reset (struct mfm_stream *s)
+ static int ipf_next_flux (struct mfm_stream *s)
+ {
+ 	struct ipf_stream *ips = s->type.flux_struct_param;
+-	uint32_t val;
++	uint32_t val = 0;
+ 	int32_t jitter;
+ 
+ 	if (!ips->flux || ips->flux_count == 0)
+@@ -1041,13 +1030,22 @@ static int ipf_next_flux (struct mfm_stream *s)
+ 
+ 	if (ips->flux_idx >= ips->flux_count)
+ 	{
+-		s->ns_to_index = s->flux;
++		IPF_TRACK_FLUX *t = &IPF_State[ips->Drive].decoder->tracks[ips->track >> 1][ips->track & 1];
++
++		/* From the last flux to the index, see ipf_cells_to_flux */
++		val = ips->track_len_ns - ips->acc_ns;
++		s->ns_to_index = s->flux + val;
++		if (t->weak)
++		{
++			ipf_cells_to_flux(t->cells, t->cell_count, &s->prng_seed, t);
++			ips->flux_count = t->flux_count;
++		}
+ 		ips->flux_idx = 0;
+ 		ips->acc_ns = 0;
+ 	}
+ 
+-	val = ips->flux[ips->flux_idx++];
+-	ips->acc_ns += val;
++	ips->acc_ns += ips->flux[ips->flux_idx];
++	val += ips->flux[ips->flux_idx++];
+ 
+ 	/* Small jitter helps weak-bit style protections when replaying one rev */
+ 	jitter = mfm_stream_rnd16(&s->prng_seed) & 3;
+@@ -1106,6 +1104,7 @@ static void IPF_FreeImage(ipf_decode *dec)
+ 		for (head = 0; head < IPF_MAX_HEAD; head++)
+ 		{
+ 			free(dec->tracks[cyl][head].flux);
++			free(dec->tracks[cyl][head].cells);
+ 			dec->tracks[cyl][head].flux = NULL;
+ 		}
+ 	}
+@@ -1269,80 +1268,45 @@ bool IPF_WriteDisk(int Drive, const char *pszFileName, uint8_t *pBuffer, int Ima
+ }
+ 
+ 
+-static int ipf_memsnapshot_state(bool bSave, IPF_STRUCT *state)
+-{
+-	int track, side;
+-
+-	MemorySnapShot_Store(state, sizeof(*state));
+-
+-	if (!state->decoder)
+-		return 0;
+-
+-	if (!bSave)
+-	{
+-		state->decoder = malloc(sizeof(ipf_decode));
+-		if (!state->decoder)
+-			return errno;
+-	}
+-	MemorySnapShot_Store(state->decoder, sizeof(ipf_decode));
+-
+-	for (track = 0; track < IPF_MAX_CYLINDER; track++)
+-	{
+-		for (side = 0; side < 2; side++)
+-		{
+-			MemorySnapShot_Store(&state->decoder->tracks[track][side],
+-			                     sizeof(IPF_TRACK_FLUX));
+-
+-			if (state->decoder->tracks[track][side].flux)
+-			{
+-				int flux_size = state->decoder->tracks[track][side].flux_count
+-				                * sizeof(uint32_t);
+-				if (!bSave)
+-				{
+-					state->decoder->tracks[track][side].flux = malloc(flux_size);
+-					if (!flux_size)
+-						return errno;
+-				}
+-				MemorySnapShot_Store(state->decoder->tracks[track][side].flux,
+-				                     flux_size);
+-			}
+-		}
+-	}
+-
+-	return 0;
+-}
+-
+ /**
+  * Save/Restore snapshot of local variables
++ *
++ * Saving must leave the drive alone: a frontend saves states while a game
++ * loads, and re-inserting the image here lost the place on the track, so
++ * the read in progress failed (a state saved during boot left TOS at the
++ * desktop). Only the position in the stream is used on restore; the tracks
++ * are decoded again from the restored image.
+  */
+ void IPF_MemorySnapShot_Capture(bool bSave)
+ {
+ 	for (int drive = 0; drive < MAX_FLOPPYDRIVES; drive++)
+ 	{
++		IPF_STRUCT saved = IPF_State[drive];
++		struct ipf_stream *ips = &IPF_State[drive].stream;
++
++		MemorySnapShot_Store(&saved, sizeof(saved));
++		if (bSave)
++			continue;
++
+ 		IPF_Eject(drive);
++		if (EmulationDrives[drive].ImageType != FLOPPY_IMAGE_TYPE_IPF)
++			continue;
+ 
+-		if (ipf_memsnapshot_state(bSave, &IPF_State[drive]))
++		if (!IPF_Insert_internal(drive, EmulationDrives[drive].pBuffer,
++					 EmulationDrives[drive].nImageBytes, true))
+ 		{
+-			perror("IPF_MemorySnapShot_Capture");
++			Log_AlertDlg(LOG_ERROR, "Error restoring IPF image %s in drive %d" ,
++			             EmulationDrives[drive].sFileName, drive);
+ 			return;
+ 		}
+ 
+-		if (EmulationDrives[drive].ImageType == FLOPPY_IMAGE_TYPE_IPF)
++		if (saved.stream.track != (unsigned int)-1
++		    && ipf_select_track(&MFM_STREAMS[drive], saved.stream.track) == 0)
+ 		{
+-			if (!IPF_Insert_internal(drive, EmulationDrives[drive].pBuffer,
+-						 EmulationDrives[drive].nImageBytes, true))
+-			{
+-				Log_AlertDlg(LOG_ERROR, "Error restoring IPF image %s in drive %d" ,
+-				             EmulationDrives[drive].sFileName, drive);
+-				return;
+-			}
+-
+-			if (IPF_State[drive].stream.track != (unsigned int)-1)
+-			{
+-				int track = IPF_State[drive].stream.track;
+-				IPF_State[drive].stream.track = (unsigned int)-1;
+-				ipf_select_track(&MFM_STREAMS[drive], track);
+-			}
++			/* A weak track has new flux now, so the count can differ */
++			ips->flux_idx = saved.stream.flux_idx < ips->flux_count ? saved.stream.flux_idx : ips->flux_count;
++			ips->acc_ns = saved.stream.acc_ns;
++			ips->jitter = saved.stream.jitter;
+ 		}
+ 	}
+ }

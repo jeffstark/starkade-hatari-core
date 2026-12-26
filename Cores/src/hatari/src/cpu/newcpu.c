@@ -5559,7 +5559,6 @@ static void m68k_run_1_ce (void)
 	bool exit = false;
 
 #ifdef WINUAE_FOR_HATARI
-	Log_Printf(LOG_DEBUG, "m68k_run_1_ce\n");
 	CpuRunCycleExact = true;
 	CpuRunFuncNoret = true;
 #endif

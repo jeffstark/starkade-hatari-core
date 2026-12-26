@@ -325,7 +325,7 @@ if(ENABLE_LIBRETRO)
 	if(LIBRETRO_STATIC)
 		set(LIBRETRO_TYPE STATIC)
 	else()
-		set(LIBRETRO_TYPE MODULE)
+		set(LIBRETRO_TYPE SHARED)
 	endif()
 
 	add_library(retro-hatari ${LIBRETRO_TYPE}
